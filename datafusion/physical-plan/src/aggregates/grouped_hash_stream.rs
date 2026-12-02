@@ -1194,10 +1194,18 @@ impl GroupedHashAggregateStream {
             )
         })?;
 
+        // The run is written in chunks of a fraction of what this operator holds now
+        // (its state and the sort's reservation), so the merge can seat it again.
+        let chunk_rows = aggregates::hash_stream::spill_chunk_rows(
+            emit.num_rows(),
+            batch_memory,
+            self.reservation.size(),
+            self.batch_size,
+        );
         let sorted_iter = IncrementalSortIterator::new(
             emit,
             self.spill_state.spill_expr.clone(),
-            self.batch_size,
+            chunk_rows,
         );
         let spillfile = self
             .spill_state

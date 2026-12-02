@@ -32,6 +32,7 @@ use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -343,7 +344,9 @@ impl FinalSpillContext {
     }
 
     /// Sorts and spills the aggregated groups. Memory reservation should be updated
-    /// by the caller.
+    /// by the caller. `held_bytes` is what the operator's reservation held when it
+    /// had to spill: the run is written in chunks of at most `held_bytes /
+    /// SPILL_RUN_CHUNKS` of the actual state (see [`spill_chunk_rows`]).
     ///
     /// Individual spill files are ordered by the `group by` keys.
     ///
@@ -351,13 +354,20 @@ impl FinalSpillContext {
     fn spill_table(
         &mut self,
         hash_table: &mut AggregateHashTable<FinalMarker>,
+        held_bytes: usize,
     ) -> Result<()> {
         let Some(batch) = hash_table.take_state_batch()? else {
             return Ok(());
         };
 
+        let chunk_rows = spill_chunk_rows(
+            batch.num_rows(),
+            get_record_batch_memory_size(&batch),
+            held_bytes,
+            self.batch_size,
+        );
         let sorted_iter =
-            IncrementalSortIterator::new(batch, self.spill_expr.clone(), self.batch_size);
+            IncrementalSortIterator::new(batch, self.spill_expr.clone(), chunk_rows);
         let spill_file = self
             .spill_manager
             .spill_record_batch_iter_and_return_max_batch_memory(
@@ -1277,7 +1287,8 @@ impl FinalHashAggregateStream {
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let timer = elapsed_compute.timer();
-        let mut result = spill_context.spill_table(&mut hash_table);
+        let held_bytes = self.reservation.size();
+        let mut result = spill_context.spill_table(&mut hash_table, held_bytes);
 
         // Spilling shrinks the aggregate table and releases its accumulated
         // memory. Update the reservation accordingly.
@@ -1323,7 +1334,8 @@ impl FinalHashAggregateStream {
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let timer = elapsed_compute.timer();
-        let replay = match spill_context.spill_table(&mut hash_table) {
+        let held_bytes = self.reservation.size();
+        let replay = match spill_context.spill_table(&mut hash_table, held_bytes) {
             Ok(()) => {
                 let group_by_metrics = hash_table.group_by_metrics().clone();
                 drop(hash_table);
@@ -1566,6 +1578,34 @@ impl RecordBatchStream for FinalHashAggregateStream {
     }
 }
 
+/// A spilled run is written in chunks of at most `1 / SPILL_RUN_CHUNKS` of what the
+/// operator held when it spilled. Reading runs back, the sort-preserving merge reserves
+/// `2 *` a run's largest chunk per stream (`get_reserved_bytes_for_record_batch_size`)
+/// and needs at least two streams, so one chunk must stay well inside the operator's
+/// share: written in `batch_size` rows, a run of wide groups was one chunk as large as
+/// the whole state and its first stream could not be seated (`ResourcesExhausted`).
+pub(super) const SPILL_RUN_CHUNKS: usize = 8;
+
+/// Rows per spilled chunk of a state batch of `rows` rows and `state_bytes` actual
+/// bytes, so a chunk holds at most `held_bytes / SPILL_RUN_CHUNKS` of it: measured
+/// from the state itself, not from a row-width estimate. At least one row, at most
+/// `batch_size`. Rows of uneven width make a chunk's bytes an average, not a bound.
+pub(super) fn spill_chunk_rows(
+    rows: usize,
+    state_bytes: usize,
+    held_bytes: usize,
+    batch_size: usize,
+) -> usize {
+    let target = (held_bytes / SPILL_RUN_CHUNKS) as u128;
+    let rows_in_target = match state_bytes {
+        0 => batch_size as u128,
+        bytes => rows as u128 * target / bytes as u128,
+    };
+    usize::try_from(rows_in_target)
+        .unwrap_or(usize::MAX)
+        .clamp(1, batch_size.max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1583,6 +1623,119 @@ mod tests {
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
     use futures::StreamExt;
+
+    /// A final aggregate of wide groups (`max` of a 1 KiB string per id) spills under a
+    /// `FairSpillPool` of 1 MiB and must read its runs back inside the same pool. Written
+    /// in `batch_size` rows, each run was one chunk of ~1 MB, and the merge's first stream
+    /// (`2 *` the chunk) could not be seated: "Failed to allocate additional … with 0.0 B
+    /// already allocated". Written in chunks of an eighth of the operator's reservation,
+    /// every run seats and the statement answers every group.
+    #[tokio::test]
+    async fn final_hash_spill_of_wide_groups_seats_in_its_share() -> Result<()> {
+        use crate::common::collect;
+        use arrow::array::{Array, StringArray};
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let (batches_n, rows_per_batch) = (4i64, 1_000i64);
+        let payload = "x".repeat(1024);
+        let batches = (0..batches_n)
+            .map(|b| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            b * rows_per_batch..(b + 1) * rows_per_batch,
+                        )),
+                        Arc::new(StringArray::from(vec![
+                            payload.as_str();
+                            rows_per_batch as usize
+                        ])),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".to_string())]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("payload", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("p")
+                .build()?,
+        )];
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggr_expr.clone(),
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?);
+        // The partial states are computed without a bound: only the final stage is measured.
+        let state =
+            collect(partial.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let state_input = TestMemoryExec::try_new_exec(&[state], partial.schema(), None)?;
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggr_expr,
+            vec![None],
+            state_input,
+            Arc::clone(&schema),
+        )?);
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(8192))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::new(FairSpillPool::new(1024 * 1024)))
+                        .build_arc()?,
+                ),
+        );
+
+        let out = collect(final_agg.execute(0, task_ctx)?).await?;
+
+        let groups: usize = out.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(groups, (batches_n * rows_per_batch) as usize);
+        for batch in &out {
+            let p = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(p.null_count(), 0);
+            assert!((0..p.len()).all(|row| p.value(row).len() == 1024));
+        }
+        let spills = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert!(
+            spills > 1,
+            "the final aggregate must spill more than one run"
+        );
+        Ok(())
+    }
+
+    /// A chunk is an eighth of what the operator held, measured from the state's own
+    /// bytes: never zero rows, never above `batch_size`, and independent of any width.
+    #[test]
+    fn spill_chunk_rows_is_a_fraction_of_the_held_bytes() {
+        // 900 groups of ~1 KiB held in 1 MiB: an eighth of it is 124 rows of this state.
+        assert_eq!(spill_chunk_rows(900, 945_000, 1_048_576, 8192), 124);
+        // Narrow state: the configured batch size still caps a chunk.
+        assert_eq!(spill_chunk_rows(100_000, 800_000, 64 << 20, 8192), 8192);
+        // One row wider than the eighth: one row per chunk, not zero.
+        assert_eq!(spill_chunk_rows(4, 4 << 20, 1 << 20, 8192), 1);
+        // An empty state (no bytes) keeps the batch size.
+        assert_eq!(spill_chunk_rows(0, 0, 1 << 20, 8192), 8192);
+    }
 
     #[tokio::test]
     async fn test_partial_hash_stream_double_emission_race_condition_bug() -> Result<()> {

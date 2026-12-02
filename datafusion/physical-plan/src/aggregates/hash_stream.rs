@@ -1584,6 +1584,105 @@ mod tests {
     use datafusion_physical_expr::expressions::col;
     use futures::StreamExt;
 
+    /// A final aggregate of wide groups (`max` of a 1 KiB string per id) spills under a
+    /// `FairSpillPool` of 1 MiB and must read its runs back inside the same pool. Written
+    /// in `batch_size` rows, each run was one chunk of ~1 MB, and the merge's first stream
+    /// (`2 *` the chunk) could not be seated: "Failed to allocate additional … with 0.0 B
+    /// already allocated". Written in chunks of an eighth of the operator's reservation,
+    /// every run seats and the statement answers every group.
+    #[tokio::test]
+    async fn final_hash_spill_of_wide_groups_seats_in_its_share() -> Result<()> {
+        use crate::common::collect;
+        use arrow::array::{Array, StringArray};
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let (batches_n, rows_per_batch) = (4i64, 1_000i64);
+        let payload = "x".repeat(1024);
+        let batches = (0..batches_n)
+            .map(|b| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            b * rows_per_batch..(b + 1) * rows_per_batch,
+                        )),
+                        Arc::new(StringArray::from(vec![
+                            payload.as_str();
+                            rows_per_batch as usize
+                        ])),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".to_string())]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("payload", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("p")
+                .build()?,
+        )];
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggr_expr.clone(),
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?);
+        // The partial states are computed without a bound: only the final stage is measured.
+        let state =
+            collect(partial.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let state_input = TestMemoryExec::try_new_exec(&[state], partial.schema(), None)?;
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggr_expr,
+            vec![None],
+            state_input,
+            Arc::clone(&schema),
+        )?);
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(8192))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::new(FairSpillPool::new(1024 * 1024)))
+                        .build_arc()?,
+                ),
+        );
+
+        let out = collect(final_agg.execute(0, task_ctx)?).await?;
+
+        let groups: usize = out.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(groups, (batches_n * rows_per_batch) as usize);
+        for batch in &out {
+            let p = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(p.null_count(), 0);
+            assert!((0..p.len()).all(|row| p.value(row).len() == 1024));
+        }
+        let spills = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert!(
+            spills > 1,
+            "the final aggregate must spill more than one run"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_partial_hash_stream_double_emission_race_condition_bug() -> Result<()> {
         // Fix for https://github.com/apache/datafusion/issues/18701

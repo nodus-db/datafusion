@@ -1058,9 +1058,9 @@ impl BinaryExpr {
             Ok(operands
                 .into_iter()
                 .reduce(|left, right| {
+                    let checked = is_checked_arithmetic(op, &left, &right, ctx.schema());
                     Arc::new(
-                        BinaryExpr::new(left, op, right)
-                            .with_fail_on_overflow(is_checked_arithmetic(op)),
+                        BinaryExpr::new(left, op, right).with_fail_on_overflow(checked),
                     ) as Arc<dyn PhysicalExpr>
                 })
                 .expect("Binary expression could not be reduced to a single expression."))
@@ -1070,9 +1070,9 @@ impl BinaryExpr {
                 ctx.decode_required_expression(node.l.as_deref(), "BinaryExpr", "left")?;
             let right =
                 ctx.decode_required_expression(node.r.as_deref(), "BinaryExpr", "right")?;
+            let checked = is_checked_arithmetic(op, &left, &right, ctx.schema());
             Ok(Arc::new(
-                BinaryExpr::new(left, op, right)
-                    .with_fail_on_overflow(is_checked_arithmetic(op)),
+                BinaryExpr::new(left, op, right).with_fail_on_overflow(checked),
             ))
         }
     }
@@ -1404,12 +1404,22 @@ fn pre_selection_scatter(
     Ok(ColumnarValue::Array(Arc::new(boolean_result)))
 }
 
-/// Nodus: `+ - *` is checked. A planned or proto-decoded arithmetic node raises
-/// `ArrowError::ArithmeticOverflow` instead of wrapping, so a worker that decodes a plan (the
-/// proto carries no flag) computes what the coordinator does. `BinaryExpr::new` still defaults to
-/// the wrapping kernels; `with_new_children` keeps the flag.
-fn is_checked_arithmetic(op: Operator) -> bool {
+/// Nodus: integer `+ - *` is checked. A planned or proto-decoded arithmetic node over integer
+/// operands raises `ArrowError::ArithmeticOverflow` instead of wrapping, so a worker that decodes
+/// a plan (the proto carries no flag) computes what the coordinator does. Every other operand
+/// type (decimal, float, temporal) keeps the kernel it had, so an overflow there is never
+/// mistaken for an integer one. `BinaryExpr::new` still defaults to the wrapping kernels;
+/// `with_new_children` keeps the flag.
+fn is_checked_arithmetic(
+    op: Operator,
+    lhs: &Arc<dyn PhysicalExpr>,
+    rhs: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> bool {
     matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
+        && [lhs, rhs]
+            .iter()
+            .all(|e| e.data_type(schema).is_ok_and(|t| t.is_integer()))
 }
 
 /// Create a binary expression whose arguments are correctly coerced.
@@ -1419,10 +1429,11 @@ pub fn binary(
     lhs: Arc<dyn PhysicalExpr>,
     op: Operator,
     rhs: Arc<dyn PhysicalExpr>,
-    _input_schema: &Schema,
+    input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
+    let checked = is_checked_arithmetic(op, &lhs, &rhs, input_schema);
     Ok(Arc::new(
-        BinaryExpr::new(lhs, op, rhs).with_fail_on_overflow(is_checked_arithmetic(op)),
+        BinaryExpr::new(lhs, op, rhs).with_fail_on_overflow(checked),
     ))
 }
 
@@ -3753,6 +3764,17 @@ mod tests {
         let sum = binary(col("a", &schema)?, Operator::Plus, lit(1_i64), &schema)?;
         let err = sum.evaluate(&batch).unwrap_err().to_string();
         assert_contains!(err, "Overflow");
+        // Only integer operands are checked: decimal and float keep the kernel they had.
+        let schema = Schema::new(vec![
+            Field::new("i", DataType::UInt8, false),
+            Field::new("d", DataType::Decimal128(38, 2), false),
+            Field::new("f", DataType::Float64, false),
+        ]);
+        let (i, d, f) = (col("i", &schema)?, col("d", &schema)?, col("f", &schema)?);
+        assert!(is_checked_arithmetic(Operator::Multiply, &i, &i, &schema));
+        assert!(!is_checked_arithmetic(Operator::Multiply, &d, &d, &schema));
+        assert!(!is_checked_arithmetic(Operator::Plus, &f, &f, &schema));
+        assert!(!is_checked_arithmetic(Operator::Divide, &i, &i, &schema));
         Ok(())
     }
 

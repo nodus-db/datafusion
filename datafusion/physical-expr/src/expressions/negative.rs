@@ -24,7 +24,7 @@ use crate::PhysicalExpr;
 
 use arrow::datatypes::FieldRef;
 use arrow::{
-    compute::kernels::numeric::neg,
+    compute::kernels::numeric::{neg, neg_wrapping},
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
@@ -90,7 +90,12 @@ impl PhysicalExpr for NegativeExpr {
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         match self.arg.evaluate(batch)? {
             ColumnarValue::Array(array) => {
-                let result = neg(array.as_ref())?;
+                // Nodus: only an integer negation is checked (`-i64::MIN` is an error).
+                let result = if array.data_type().is_integer() {
+                    neg(array.as_ref())?
+                } else {
+                    neg_wrapping(array.as_ref())?
+                };
                 Ok(ColumnarValue::Array(result))
             }
             ColumnarValue::Scalar(scalar) => {

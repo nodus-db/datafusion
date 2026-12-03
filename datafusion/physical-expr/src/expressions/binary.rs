@@ -1058,7 +1058,10 @@ impl BinaryExpr {
             Ok(operands
                 .into_iter()
                 .reduce(|left, right| {
-                    Arc::new(BinaryExpr::new(left, op, right)) as Arc<dyn PhysicalExpr>
+                    Arc::new(
+                        BinaryExpr::new(left, op, right)
+                            .with_fail_on_overflow(is_checked_arithmetic(op)),
+                    ) as Arc<dyn PhysicalExpr>
                 })
                 .expect("Binary expression could not be reduced to a single expression."))
         } else {
@@ -1067,7 +1070,10 @@ impl BinaryExpr {
                 ctx.decode_required_expression(node.l.as_deref(), "BinaryExpr", "left")?;
             let right =
                 ctx.decode_required_expression(node.r.as_deref(), "BinaryExpr", "right")?;
-            Ok(Arc::new(BinaryExpr::new(left, op, right)))
+            Ok(Arc::new(
+                BinaryExpr::new(left, op, right)
+                    .with_fail_on_overflow(is_checked_arithmetic(op)),
+            ))
         }
     }
 }
@@ -1398,6 +1404,14 @@ fn pre_selection_scatter(
     Ok(ColumnarValue::Array(Arc::new(boolean_result)))
 }
 
+/// Nodus: `+ - *` is checked. A planned or proto-decoded arithmetic node raises
+/// `ArrowError::ArithmeticOverflow` instead of wrapping, so a worker that decodes a plan (the
+/// proto carries no flag) computes what the coordinator does. `BinaryExpr::new` still defaults to
+/// the wrapping kernels; `with_new_children` keeps the flag.
+fn is_checked_arithmetic(op: Operator) -> bool {
+    matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
+}
+
 /// Create a binary expression whose arguments are correctly coerced.
 /// This function errors if it is not possible to coerce the arguments
 /// to computational types supported by the operator.
@@ -1407,7 +1421,9 @@ pub fn binary(
     rhs: Arc<dyn PhysicalExpr>,
     _input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::new(BinaryExpr::new(lhs, op, rhs)))
+    Ok(Arc::new(
+        BinaryExpr::new(lhs, op, rhs).with_fail_on_overflow(is_checked_arithmetic(op)),
+    ))
 }
 
 /// Create a similar to expression
@@ -3722,6 +3738,21 @@ mod tests {
             assert_eq!(&dictionary_result, &utf8_result);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn planned_integer_arithmetic_is_checked() -> Result<()> {
+        // Nodus: `binary()` (and the proto decoder) build checked `+ - *`: `i64::MAX + 1` is an
+        // error, not `i64::MIN`.
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![i64::MAX])) as ArrayRef],
+        )?;
+        let sum = binary(col("a", &schema)?, Operator::Plus, lit(1_i64), &schema)?;
+        let err = sum.evaluate(&batch).unwrap_err().to_string();
+        assert_contains!(err, "Overflow");
         Ok(())
     }
 

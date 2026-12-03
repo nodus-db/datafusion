@@ -291,3 +291,69 @@ SELECT id, x IN (SELECT y FROM s WHERE s.c < o.c) FROM o
 
 statement error PROJECTED_SUBQUERY_UNSUPPORTED
 SELECT id, EXISTS (SELECT 1 FROM s WHERE s.c < o.c) FROM o
+
+# correlated subqueries under AND / OR / NOT / CASE (hand-derived, amend4)
+query IB
+SELECT id, EXISTS (SELECT 1 FROM s WHERE s.c = o.c) AND c = 'A' FROM o ORDER BY id
+----
+1 true
+2 true
+3 true
+4 false
+5 false
+6 false
+7 false
+8 false
+9 false
+
+query IB
+SELECT id, NOT EXISTS (SELECT 1 FROM s WHERE s.c = o.c) OR c = 'B' FROM o ORDER BY id
+----
+1 false
+2 false
+3 false
+4 true
+5 true
+6 false
+7 true
+8 true
+9 true
+
+query IB
+SELECT id, NOT (x IN (SELECT y FROM s WHERE s.c = o.c)) AND x IS NULL FROM o ORDER BY id
+----
+1 false
+2 false
+3 NULL
+4 false
+5 NULL
+6 false
+7 false
+8 true
+9 false
+
+query IB
+SELECT id, (x IN (SELECT y FROM s WHERE s.c = o.c)) OR c = 'B' FROM o ORDER BY id
+----
+1 true
+2 NULL
+3 NULL
+4 true
+5 true
+6 NULL
+7 false
+8 NULL
+9 NULL
+
+query II
+SELECT id, CASE WHEN EXISTS (SELECT 1 FROM s WHERE s.c = o.c) THEN 1 ELSE 0 END FROM o ORDER BY id
+----
+1 1
+2 1
+3 1
+4 1
+5 1
+6 1
+7 0
+8 0
+9 0

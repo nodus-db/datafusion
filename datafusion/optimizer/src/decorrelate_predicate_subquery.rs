@@ -360,8 +360,8 @@ fn projected_subquery(
             .aggregate(Vec::<Expr>::new(), vec![count_all().alias("cnt")])?
             .alias(g_alias.clone())?
             .build()?;
-        let plan = LogicalPlanBuilder::from((*join.left).clone())
-            .cross_join(facts)?
+        let plan = LogicalPlanBuilder::from(facts)
+            .cross_join((*join.left).clone())?
             .build()?;
         let cnt = g_col("cnt");
         let exists = cnt.clone().is_not_null().and(cnt.gt(lit(0i64)));
@@ -381,8 +381,8 @@ fn projected_subquery(
         .alias(g_alias.clone())?
         .build()?;
     let plan = if keys.is_empty() {
-        LogicalPlanBuilder::from(mark_plan)
-            .cross_join(facts)?
+        LogicalPlanBuilder::from(facts)
+            .cross_join(mark_plan)?
             .build()?
     } else {
         let on = conjunction(
@@ -2429,8 +2429,8 @@ mod tests {
         assert!(
             cross.is_some_and(|j| j.filter.is_none()
                 && j.on.is_empty()
-                && is_global_aggregate(&j.right)),
-            "the only predicate-less join must have a one-row aggregate on the right:\n{}",
+                && is_global_aggregate(&j.left)),
+            "the only predicate-less join must buffer the one-row aggregate (left):\n{}",
             out.display_indent()
         );
         Ok(())
@@ -2460,7 +2460,7 @@ mod tests {
             .build()?;
         let (out, joins) = projected(plan)?;
         assert_eq!(joins.len(), 1, "{}", out.display_indent());
-        assert!(joins[0].filter.is_none() && is_global_aggregate(&joins[0].right));
+        assert!(joins[0].filter.is_none() && is_global_aggregate(&joins[0].left));
         Ok(())
     }
 

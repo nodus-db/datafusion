@@ -92,7 +92,9 @@ impl PhysicalExpr for NegativeExpr {
             ColumnarValue::Array(array) => {
                 // Nodus: only an integer negation is checked (`-i64::MIN` is an error).
                 let result = if array.data_type().is_integer() {
-                    neg(array.as_ref())?
+                    neg(array.as_ref()).map_err(|e| {
+                        datafusion_common::error::integer_overflow(e.into())
+                    })?
                 } else {
                     neg_wrapping(array.as_ref())?
                 };

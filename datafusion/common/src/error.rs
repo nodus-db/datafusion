@@ -365,6 +365,27 @@ impl From<ArrowError> for DataFusionError {
     }
 }
 
+/// Nodus: the prefix of an integer arithmetic overflow raised by a checked arrow kernel. The kernel
+/// text ("Overflow happened on: ..") does not name the operand type, and a decimal kernel raises
+/// the same text, so the integer paths mark their own error. A worker's error reaches the
+/// coordinator as text; this prefix is the stable discriminant a caller matches on.
+pub const INTEGER_OVERFLOW_MARKER: &str = "nodus.integer_overflow: ";
+
+/// `err` with [`INTEGER_OVERFLOW_MARKER`] in front of its message when it is an arrow arithmetic
+/// overflow, else `err` unchanged. Call it only where both operands are integers.
+pub fn integer_overflow(err: DataFusionError) -> DataFusionError {
+    match err {
+        DataFusionError::ArrowError(inner, backtrace) => match *inner {
+            ArrowError::ArithmeticOverflow(message) => ArrowError::ArithmeticOverflow(
+                format!("{INTEGER_OVERFLOW_MARKER}{message}"),
+            )
+            .into(),
+            other => DataFusionError::ArrowError(Box::new(other), backtrace),
+        },
+        other => other,
+    }
+}
+
 impl From<DataFusionError> for ArrowError {
     fn from(e: DataFusionError) -> Self {
         match e {

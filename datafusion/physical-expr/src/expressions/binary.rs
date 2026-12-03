@@ -637,19 +637,67 @@ impl PhysicalExpr for BinaryExpr {
             {
                 return apply_time_interval(&lhs, &rhs, true);
             }
-            Operator::Plus if self.fail_on_overflow => return apply(&lhs, &rhs, add),
-            Operator::Plus => return apply(&lhs, &rhs, add_wrapping),
+            Operator::Plus if self.fail_on_overflow => {
+                return integer_marked(
+                    apply(&lhs, &rhs, add),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Plus => {
+                return integer_marked(
+                    apply(&lhs, &rhs, add_wrapping),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
             // Special case: Date - Date returns Int64 (days difference)
             // This aligns with PostgreSQL, DuckDB, and MySQL behavior
             Operator::Minus if is_date_minus_date(&left_data_type, &right_data_type) => {
                 return apply_date_subtraction(&lhs, &rhs);
             }
-            Operator::Minus if self.fail_on_overflow => return apply(&lhs, &rhs, sub),
-            Operator::Minus => return apply(&lhs, &rhs, sub_wrapping),
-            Operator::Multiply if self.fail_on_overflow => return apply(&lhs, &rhs, mul),
-            Operator::Multiply => return apply(&lhs, &rhs, mul_wrapping),
-            Operator::Divide => return apply(&lhs, &rhs, div),
-            Operator::Modulo => return apply(&lhs, &rhs, rem),
+            Operator::Minus if self.fail_on_overflow => {
+                return integer_marked(
+                    apply(&lhs, &rhs, sub),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Minus => {
+                return integer_marked(
+                    apply(&lhs, &rhs, sub_wrapping),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Multiply if self.fail_on_overflow => {
+                return integer_marked(
+                    apply(&lhs, &rhs, mul),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Multiply => {
+                return integer_marked(
+                    apply(&lhs, &rhs, mul_wrapping),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Divide => {
+                return integer_marked(
+                    apply(&lhs, &rhs, div),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
+            Operator::Modulo => {
+                return integer_marked(
+                    apply(&lhs, &rhs, rem),
+                    &left_data_type,
+                    &right_data_type,
+                );
+            }
 
             Operator::Eq
             | Operator::NotEq
@@ -1406,10 +1454,10 @@ fn pre_selection_scatter(
 
 /// Nodus: integer `+ - *` is checked. A planned or proto-decoded arithmetic node over integer
 /// operands raises `ArrowError::ArithmeticOverflow` instead of wrapping, so a worker that decodes
-/// a plan (the proto carries no flag) computes what the coordinator does. Every other operand
-/// type (decimal, float, temporal) keeps the kernel it had, so an overflow there is never
-/// mistaken for an integer one. `BinaryExpr::new` still defaults to the wrapping kernels;
-/// `with_new_children` keeps the flag.
+/// a plan (the proto carries no flag) computes what the coordinator does. An operand whose type is
+/// known to be decimal, float or temporal keeps the kernel it had; an operand whose type cannot be
+/// resolved is treated as an integer (fail closed: no silent wrap). `BinaryExpr::new` still
+/// defaults to the wrapping kernels; `with_new_children` keeps the flag.
 fn is_checked_arithmetic(
     op: Operator,
     lhs: &Arc<dyn PhysicalExpr>,
@@ -1419,7 +1467,22 @@ fn is_checked_arithmetic(
     matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
         && [lhs, rhs]
             .iter()
-            .all(|e| e.data_type(schema).is_ok_and(|t| t.is_integer()))
+            .all(|e| !matches!(e.data_type(schema), Ok(t) if !t.is_integer()))
+}
+
+/// Nodus: an arithmetic error over two integer operands carries the integer-overflow marker
+/// (`datafusion_common::error::INTEGER_OVERFLOW_MARKER`); the same arrow text from a decimal
+/// kernel does not, so a caller can tell the two apart.
+fn integer_marked(
+    result: Result<ColumnarValue>,
+    lhs: &DataType,
+    rhs: &DataType,
+) -> Result<ColumnarValue> {
+    if lhs.is_integer() && rhs.is_integer() {
+        result.map_err(datafusion_common::error::integer_overflow)
+    } else {
+        result
+    }
 }
 
 /// Create a binary expression whose arguments are correctly coerced.
@@ -3764,6 +3827,33 @@ mod tests {
         let sum = binary(col("a", &schema)?, Operator::Plus, lit(1_i64), &schema)?;
         let err = sum.evaluate(&batch).unwrap_err().to_string();
         assert_contains!(err, "Overflow");
+        assert_contains!(err, datafusion_common::error::INTEGER_OVERFLOW_MARKER);
+        // A decimal sum past its precision may be an error, but never an integer one.
+        let dmax = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+        let dschema =
+            Schema::new(vec![Field::new("d", DataType::Decimal128(38, 0), false)]);
+        let dbatch = RecordBatch::try_new(
+            Arc::new(dschema.clone()),
+            vec![Arc::new(
+                arrow::array::Decimal128Array::from(vec![dmax])
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ) as ArrayRef],
+        )?;
+        let dsum = binary(
+            col("d", &dschema)?,
+            Operator::Plus,
+            col("d", &dschema)?,
+            &dschema,
+        )?;
+        if let Err(error) = dsum.evaluate(&dbatch) {
+            assert!(
+                !error
+                    .to_string()
+                    .contains(datafusion_common::error::INTEGER_OVERFLOW_MARKER),
+                "{error}"
+            );
+        }
         // Only integer operands are checked: decimal and float keep the kernel they had.
         let schema = Schema::new(vec![
             Field::new("i", DataType::UInt8, false),

@@ -2337,6 +2337,11 @@ impl ScalarValue {
             v.neg_checked()
                 .map_err(|e| arrow_datafusion_err!(e).context(ctx()))
         }
+        // Nodus: an integer negation that leaves its type carries the integer-overflow marker.
+        fn neg_integer<T: ArrowNativeTypeOp>(v: T) -> Result<T> {
+            v.neg_checked()
+                .map_err(|e| crate::error::integer_overflow(e.into()))
+        }
         match self {
             ScalarValue::Int8(None)
             | ScalarValue::Int16(None)
@@ -2359,10 +2364,10 @@ impl ScalarValue {
             ScalarValue::Float16(Some(v)) => Ok(ScalarValue::Float16(Some(-v))),
             ScalarValue::Float64(Some(v)) => Ok(ScalarValue::Float64(Some(-v))),
             ScalarValue::Float32(Some(v)) => Ok(ScalarValue::Float32(Some(-v))),
-            ScalarValue::Int8(Some(v)) => Ok(ScalarValue::Int8(Some(v.neg_checked()?))),
-            ScalarValue::Int16(Some(v)) => Ok(ScalarValue::Int16(Some(v.neg_checked()?))),
-            ScalarValue::Int32(Some(v)) => Ok(ScalarValue::Int32(Some(v.neg_checked()?))),
-            ScalarValue::Int64(Some(v)) => Ok(ScalarValue::Int64(Some(v.neg_checked()?))),
+            ScalarValue::Int8(Some(v)) => Ok(ScalarValue::Int8(Some(neg_integer(*v)?))),
+            ScalarValue::Int16(Some(v)) => Ok(ScalarValue::Int16(Some(neg_integer(*v)?))),
+            ScalarValue::Int32(Some(v)) => Ok(ScalarValue::Int32(Some(neg_integer(*v)?))),
+            ScalarValue::Int64(Some(v)) => Ok(ScalarValue::Int64(Some(neg_integer(*v)?))),
             ScalarValue::IntervalYearMonth(Some(v)) => Ok(
                 ScalarValue::IntervalYearMonth(Some(neg_checked_with_ctx(*v, || {
                     format!("In negation of IntervalYearMonth({v})")

@@ -28,17 +28,18 @@ use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchemaRef, ExprSchema, NullEquality, Result, assert_or_internal_err,
-    plan_err,
+    Column, DFSchemaRef, ExprSchema, NullEquality, Result, ScalarValue,
+    assert_or_internal_err, internal_err, plan_err,
 };
 use datafusion_expr::expr::{Exists, InSubquery};
-use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
-use datafusion_expr::logical_plan::{JoinType, Subquery};
+use datafusion_expr::expr_rewriter::{NamePreserver, create_col_from_scalar_expr};
+use datafusion_expr::logical_plan::{JoinType, Projection, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
     BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator, exists,
-    in_subquery, lit, not, not_exists, not_in_subquery,
+    in_subquery, lit, not, not_exists, not_in_subquery, when,
 };
+use datafusion_functions_aggregate::count::{count, count_all};
 
 use log::debug;
 
@@ -68,6 +69,14 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
                 subquery.transform_down(|p| self.rewrite(p, config))
             })?
             .data;
+
+        if let LogicalPlan::Projection(projection) = plan {
+            return if projection.expr.iter().any(has_subquery) {
+                rewrite_projection(projection, config).map(Transformed::yes)
+            } else {
+                Ok(Transformed::no(LogicalPlan::Projection(projection)))
+            };
+        }
 
         let LogicalPlan::Filter(filter) = plan else {
             return Ok(Transformed::no(plan));
@@ -176,6 +185,226 @@ fn rewrite_inner_subqueries(
         _ => Ok(Transformed::no(e)),
     })?;
     Ok((cur_input, expr_without_subqueries.data))
+}
+
+/// Rewrite `IN`/`EXISTS` subqueries inside the expressions of a projection (Nodus patch,
+/// until DataFusion 56's `decorrelate_predicate_subquery` replaces it) using only
+/// operators that already exist and are linear in the input sizes: a hash `LeftMark`
+/// join on the equi keys, one aggregate over the subquery (`count(*)`, `count(y)`),
+/// a left join on the correlation keys (correlated) or a one-row cross join
+/// (uncorrelated), and a three-valued CASE. See [`projected_subquery`].
+fn rewrite_projection(
+    projection: Projection,
+    config: &dyn OptimizerConfig,
+) -> Result<LogicalPlan> {
+    let mut cur_input = Arc::unwrap_or_clone(projection.input);
+    let alias = config.alias_generator();
+    let name_preserver = NamePreserver::new_for_projection();
+    let mut exprs = Vec::with_capacity(projection.expr.len());
+    for expr in projection.expr {
+        let saved_name = name_preserver.save(&expr);
+        let rewritten = expr.transform(|e| match e {
+            Expr::Exists(Exists {
+                subquery: Subquery { subquery, .. },
+                negated,
+            }) => {
+                let (plan, replacement) =
+                    projected_subquery(&cur_input, &subquery, None, negated, alias)?;
+                cur_input = plan;
+                Ok(Transformed::yes(replacement))
+            }
+            Expr::InSubquery(InSubquery {
+                expr,
+                subquery: Subquery { subquery, .. },
+                negated,
+            }) => {
+                let (plan, replacement) = projected_subquery(
+                    &cur_input,
+                    &subquery,
+                    Some(expr.as_ref()),
+                    negated,
+                    alias,
+                )?;
+                cur_input = plan;
+                Ok(Transformed::yes(replacement))
+            }
+            _ => Ok(Transformed::no(e)),
+        })?;
+        exprs.push(saved_name.restore(rewritten.data));
+    }
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        exprs,
+        Arc::new(cur_input),
+    )?))
+}
+
+fn refs_alias(expr: &Expr, alias: &str) -> Result<bool> {
+    let mut columns = std::collections::HashSet::new();
+    expr_to_columns(expr, &mut columns)?;
+    Ok(columns
+        .iter()
+        .any(|c| c.relation.as_ref().is_some_and(|r| r.table() == alias)))
+}
+
+/// Replace one subquery of a projection by a boolean expression over `left` extended with
+/// linear-size helper columns; returns the extended plan and the expression.
+///
+/// With `S'` the subquery after the correlated equalities were pulled up, `x` the left
+/// side of `IN` and `y` its output column:
+/// - `EXISTS`, correlated: `LeftMark Join(left, S' on correlation keys)`, value = mark.
+/// - `EXISTS`, uncorrelated: `left CROSS JOIN Aggregate(count(*))`, one row, value = `cnt > 0`.
+/// - `IN`: `LeftMark Join(on x = y AND correlation keys)` gives the match mark; the per-key facts
+///   `cnt = count(*)`, `cnt_nn = count(y)` come from ONE aggregate grouped by the correlation
+///   keys (no keys: global, one row) joined with a left join on the keys (cross join if
+///   uncorrelated). Value, in SQL three-valued logic: match -> TRUE; empty -> FALSE; `x`
+///   NULL -> NULL; `cnt > cnt_nn` (a NULL in the set) -> NULL; else FALSE. `NOT` of it for `NOT IN`.
+///
+/// Only equality correlations are linear; anything else is refused with a typed error.
+fn projected_subquery(
+    left: &LogicalPlan,
+    subquery: &LogicalPlan,
+    in_expr: Option<&Expr>,
+    negated: bool,
+    alias_generator: &Arc<AliasGenerator>,
+) -> Result<(LogicalPlan, Expr)> {
+    let alias = alias_generator.next("__correlated_sq");
+    let refuse = |why: &str| {
+        plan_err!(
+            "PROJECTED_SUBQUERY_UNSUPPORTED: {why}; only equality correlations are supported in a projected subquery"
+        )
+    };
+    let in_predicate = match in_expr {
+        Some(x) => {
+            if subquery.schema().fields().len() != 1 {
+                return refuse("an IN subquery must return exactly one column");
+            }
+            let y = subquery
+                .head_output_expr()?
+                .map_or(plan_err!("single expression required."), Ok)?;
+            Some(Expr::eq(x.clone(), y))
+        }
+        None => None,
+    };
+    let Some(mark_plan) = build_join(
+        left,
+        subquery,
+        in_predicate.as_ref(),
+        JoinType::LeftMark,
+        alias.clone(),
+    )?
+    else {
+        return refuse("the subquery cannot be decorrelated");
+    };
+    let LogicalPlan::Join(join) = &mark_plan else {
+        return internal_err!("a mark join was expected");
+    };
+    let mark = Expr::Column(Column::new(Some(alias.clone()), "mark"));
+
+    // The `x = y` conjunct is the match predicate; every other conjunct is a correlation
+    // and must be an equality `outer = alias.column`.
+    let y_col = match &in_predicate {
+        Some(Expr::BinaryExpr(BinaryExpr { right, .. })) => Some(Expr::Column(
+            create_col_from_scalar_expr(right.deref(), alias.clone())?,
+        )),
+        _ => None,
+    };
+    let match_conjunct = match (&in_predicate, &y_col) {
+        (Some(Expr::BinaryExpr(BinaryExpr { left, .. })), Some(y)) => {
+            Some(Expr::eq(left.deref().clone(), y.clone()))
+        }
+        _ => None,
+    };
+    let mut keys: Vec<(Expr, Column)> = vec![];
+    for conjunct in join
+        .filter
+        .clone()
+        .map(split_conjunction_owned)
+        .unwrap_or_default()
+    {
+        if Some(&conjunct) == match_conjunct.as_ref() || conjunct == lit(true) {
+            continue;
+        }
+        let Expr::BinaryExpr(BinaryExpr {
+            left: a,
+            op: Operator::Eq,
+            right: b,
+        }) = conjunct
+        else {
+            return refuse("a correlation is not an equality");
+        };
+        let (outer, inner) = match (refs_alias(&a, &alias)?, refs_alias(&b, &alias)?) {
+            (false, true) => (*a, *b),
+            (true, false) => (*b, *a),
+            _ => {
+                return refuse(
+                    "a correlation does not compare an outer and an inner expression",
+                );
+            }
+        };
+        let Expr::Column(inner) = inner else {
+            return refuse("a correlation compares an inner expression, not a column");
+        };
+        keys.push((outer, inner));
+    }
+
+    let g_alias = format!("{alias}_g");
+    let g_col = |name: &str| Expr::Column(Column::new(Some(g_alias.clone()), name));
+    let right = (*join.right).clone();
+
+    let Some(y_col) = y_col else {
+        // EXISTS
+        if !keys.is_empty() {
+            return Ok((mark_plan, if negated { !mark } else { mark }));
+        }
+        let facts = LogicalPlanBuilder::from(right)
+            .aggregate(Vec::<Expr>::new(), vec![count_all().alias("cnt")])?
+            .alias(g_alias.clone())?
+            .build()?;
+        let plan = LogicalPlanBuilder::from((*join.left).clone())
+            .cross_join(facts)?
+            .build()?;
+        let cnt = g_col("cnt");
+        let exists = cnt.clone().is_not_null().and(cnt.gt(lit(0i64)));
+        return Ok((plan, if negated { !exists } else { exists }));
+    };
+
+    let group_exprs: Vec<Expr> =
+        keys.iter().map(|(_, c)| Expr::Column(c.clone())).collect();
+    let facts = LogicalPlanBuilder::from(right)
+        .aggregate(
+            group_exprs,
+            vec![
+                count_all().alias("cnt"),
+                count(y_col.clone()).alias("cnt_nn"),
+            ],
+        )?
+        .alias(g_alias.clone())?
+        .build()?;
+    let plan = if keys.is_empty() {
+        LogicalPlanBuilder::from(mark_plan)
+            .cross_join(facts)?
+            .build()?
+    } else {
+        let on = conjunction(
+            keys.iter()
+                .map(|(outer, inner)| outer.clone().eq(g_col(&inner.name))),
+        )
+        .unwrap_or_else(|| lit(true));
+        LogicalPlanBuilder::from(mark_plan)
+            .join_on(facts, JoinType::Left, Some(on))?
+            .build()?
+    };
+    let (cnt, cnt_nn) = (g_col("cnt"), g_col("cnt_nn"));
+    let x = in_expr.cloned().unwrap_or_else(|| lit(true));
+    let value = when(mark, lit(true))
+        .when(
+            cnt.clone().is_null().or(cnt.clone().eq(lit(0i64))),
+            lit(false),
+        )
+        .when(x.is_null(), lit(ScalarValue::Boolean(None)))
+        .when(cnt.gt(cnt_nn), lit(ScalarValue::Boolean(None)))
+        .otherwise(lit(false))?;
+    Ok((plan, if negated { !value } else { value }))
 }
 
 enum SubqueryPredicate {
@@ -2122,5 +2351,132 @@ mod tests {
                 TableScan: TEST_B [A:UInt32, B:UInt32]
         "
         )
+    }
+
+    // Projected subqueries (Nodus): plan SHAPE, asserted structurally. The values are
+    // asserted by sqllogictest/test_files/subquery_projection_nodus.slt.
+
+    fn projected(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<datafusion_expr::Join>)> {
+        let rule = DecorrelatePredicateSubquery::new();
+        let out = rule.rewrite(plan, &crate::OptimizerContext::new())?.data;
+        let mut joins = vec![];
+        out.apply(|p| {
+            if let LogicalPlan::Join(j) = p {
+                joins.push(j.clone());
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        Ok((out, joins))
+    }
+
+    fn is_global_aggregate(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::SubqueryAlias(a) => is_global_aggregate(&a.input),
+            LogicalPlan::Aggregate(g) => g.group_expr.is_empty(),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn projected_in_correlated_is_a_linear_plan() -> Result<()> {
+        let sq = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(out_ref_col(DataType::UInt32, "test.a").eq(col("sq.a")))?
+                .project(vec![col("c")])?
+                .build()?,
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("test")?)
+            .project(vec![in_subquery(col("test.c"), sq)])?
+            .build()?;
+        let name = plan.schema().field(0).name().clone();
+        let (out, joins) = projected(plan)?;
+        assert_eq!(
+            out.schema().field(0).name(),
+            &name,
+            "the column name is preserved"
+        );
+        assert_eq!(out.schema().fields().len(), 1);
+        let mut types: Vec<_> = joins.iter().map(|j| j.join_type).collect();
+        types.sort_by_key(|t| t.to_string());
+        assert_eq!(types, vec![JoinType::Left, JoinType::LeftMark]);
+        // every join carries an equality filter: no cross product, no predicate-less join
+        assert!(
+            joins.iter().all(|j| j.filter.is_some()),
+            "{}",
+            out.display_indent()
+        );
+        assert!(!out.expressions().iter().any(has_subquery));
+        Ok(())
+    }
+
+    #[test]
+    fn projected_in_uncorrelated_crosses_a_single_row() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("test")?)
+            .project(vec![in_subquery(
+                col("test.c"),
+                test_subquery_with_name("sq")?,
+            )])?
+            .build()?;
+        let (out, joins) = projected(plan)?;
+        assert_eq!(joins.len(), 2, "{}", out.display_indent());
+        let mark = joins.iter().find(|j| j.join_type == JoinType::LeftMark);
+        assert!(
+            mark.is_some_and(|j| j.filter.is_some()),
+            "{}",
+            out.display_indent()
+        );
+        let cross = joins.iter().find(|j| j.join_type == JoinType::Inner);
+        assert!(
+            cross.is_some_and(|j| j.filter.is_none()
+                && j.on.is_empty()
+                && is_global_aggregate(&j.right)),
+            "the only predicate-less join must have a one-row aggregate on the right:\n{}",
+            out.display_indent()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn projected_exists_correlated_is_one_mark_join() -> Result<()> {
+        let sq = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(out_ref_col(DataType::UInt32, "test.a").eq(col("sq.a")))?
+                .project(vec![col("c")])?
+                .build()?,
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("test")?)
+            .project(vec![not_exists(sq)])?
+            .build()?;
+        let (out, joins) = projected(plan)?;
+        assert_eq!(joins.len(), 1, "{}", out.display_indent());
+        assert_eq!(joins[0].join_type, JoinType::LeftMark);
+        Ok(())
+    }
+
+    #[test]
+    fn projected_exists_uncorrelated_crosses_a_single_row() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("test")?)
+            .project(vec![exists(test_subquery_with_name("sq")?)])?
+            .build()?;
+        let (out, joins) = projected(plan)?;
+        assert_eq!(joins.len(), 1, "{}", out.display_indent());
+        assert!(joins[0].filter.is_none() && is_global_aggregate(&joins[0].right));
+        Ok(())
+    }
+
+    #[test]
+    fn projected_non_equality_correlation_is_refused() -> Result<()> {
+        let sq = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(out_ref_col(DataType::UInt32, "test.a").lt(col("sq.a")))?
+                .project(vec![col("c")])?
+                .build()?,
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("test")?)
+            .project(vec![in_subquery(col("test.c"), sq)])?
+            .build()?;
+        let err = projected(plan).unwrap_err().to_string();
+        assert!(err.contains("PROJECTED_SUBQUERY_UNSUPPORTED"), "{err}");
+        Ok(())
     }
 }

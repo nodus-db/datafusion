@@ -228,6 +228,9 @@ struct FinalSpillContext {
     spill_manager: SpillManager,
     /// Spill runs waiting to be merged, they're all sorted by full group-by keys.
     spills: Vec<SortedSpillFile>,
+    /// Rows of the largest chunk any run was written in (see [`spill_chunk_rows`]); at least
+    /// one. The merge that replays the runs emits at most this many rows per batch.
+    max_chunk_rows: usize,
 }
 
 /// Hash aggregation is implemented in two stages: partial and final. This
@@ -336,6 +339,7 @@ impl FinalSpillContext {
             spill_expr,
             spill_manager,
             spills: vec![],
+            max_chunk_rows: 1,
         })
     }
 
@@ -366,6 +370,7 @@ impl FinalSpillContext {
             held_bytes,
             self.batch_size,
         );
+        self.max_chunk_rows = self.max_chunk_rows.max(chunk_rows);
         let sorted_iter =
             IncrementalSortIterator::new(batch, self.spill_expr.clone(), chunk_rows);
         let spill_file = self
@@ -403,6 +408,7 @@ impl FinalSpillContext {
             spill_expr,
             spill_manager,
             spills,
+            max_chunk_rows,
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
@@ -410,13 +416,17 @@ impl FinalSpillContext {
         // operator. Keep them under one consumer registration so a fair memory
         // pool does not divide this operator's quota between its own phases.
         let merge_reservation = reservation.new_empty();
+        // The replay table holds a whole merged batch before it finalizes any group of it, and
+        // a merge of several runs emits `batch_size` rows at a time whatever their width:
+        // as many rows as the runs' own chunks (an eighth of what the operator held) keep
+        // the batch inside the share the runs were sized for.
         let merged = StreamingMergeBuilder::new()
             .with_schema(spill_schema)
             .with_spill_manager(spill_manager)
             .with_sorted_spill_files(spills)
             .with_expressions(&spill_expr)
             .with_metrics(baseline_metrics.intermediate())
-            .with_batch_size(batch_size)
+            .with_batch_size(max_chunk_rows.min(batch_size))
             .with_reservation(merge_reservation)
             .build()?;
         let replay = OrderedFinalAggregateStream::new_with_input_and_metrics(

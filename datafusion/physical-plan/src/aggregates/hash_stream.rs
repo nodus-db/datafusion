@@ -228,6 +228,9 @@ struct FinalSpillContext {
     spill_manager: SpillManager,
     /// Spill runs waiting to be merged, they're all sorted by full group-by keys.
     spills: Vec<SortedSpillFile>,
+    /// Rows of the largest chunk any run was written in (see [`spill_chunk_rows`]); at least
+    /// one. The merge that replays the runs emits at most this many rows per batch.
+    max_chunk_rows: usize,
 }
 
 /// Hash aggregation is implemented in two stages: partial and final. This
@@ -336,6 +339,7 @@ impl FinalSpillContext {
             spill_expr,
             spill_manager,
             spills: vec![],
+            max_chunk_rows: 1,
         })
     }
 
@@ -366,6 +370,7 @@ impl FinalSpillContext {
             held_bytes,
             self.batch_size,
         );
+        self.max_chunk_rows = self.max_chunk_rows.max(chunk_rows);
         let sorted_iter =
             IncrementalSortIterator::new(batch, self.spill_expr.clone(), chunk_rows);
         let spill_file = self
@@ -403,6 +408,7 @@ impl FinalSpillContext {
             spill_expr,
             spill_manager,
             spills,
+            max_chunk_rows,
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
@@ -410,13 +416,17 @@ impl FinalSpillContext {
         // operator. Keep them under one consumer registration so a fair memory
         // pool does not divide this operator's quota between its own phases.
         let merge_reservation = reservation.new_empty();
+        // The replay table holds a whole merged batch before it finalizes any group of it, and
+        // a merge of several runs emits `batch_size` rows at a time whatever their width:
+        // as many rows as the runs' own chunks (an eighth of what the operator held) keep
+        // the batch inside the share the runs were sized for.
         let merged = StreamingMergeBuilder::new()
             .with_schema(spill_schema)
             .with_spill_manager(spill_manager)
             .with_sorted_spill_files(spills)
             .with_expressions(&spill_expr)
             .with_metrics(baseline_metrics.intermediate())
-            .with_batch_size(batch_size)
+            .with_batch_size(max_chunk_rows.min(batch_size))
             .with_reservation(merge_reservation)
             .build()?;
         let replay = OrderedFinalAggregateStream::new_with_input_and_metrics(
@@ -1716,9 +1726,114 @@ mod tests {
             .metrics()
             .and_then(|m| m.spill_count())
             .unwrap_or(0);
+        // The partial state is one batch, so the final aggregate spills one run and reads it
+        // back chunk by chunk; several merged runs are
+        // `final_hash_replay_of_many_wide_runs_seats_in_its_share`.
+        assert!(spills >= 1, "the final aggregate must spill");
+        Ok(())
+    }
+
+    /// Several spilled runs are merged, and the replay table must hold a whole merged batch
+    /// before it finalizes a group of it. The merge emitted `batch_size` rows (8192) at a time
+    /// whatever the width of the groups: eight state batches of 800 wide groups (about 6.5 MiB
+    /// of state) spilled as three runs in a 2 MiB pool were replayed as one batch of every
+    /// group, "Failed to allocate additional … for FinalHashAggregateStream … with 0.0 B
+    /// already allocated". A single run is read back chunk by chunk, so only a merge of two or
+    /// more runs shows it (`final_hash_spill_of_wide_groups_seats_in_its_share` reads one).
+    #[tokio::test]
+    async fn final_hash_replay_of_many_wide_runs_seats_in_its_share() -> Result<()> {
+        use crate::common::collect;
+        use arrow::array::{Array, StringArray};
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let (batches_n, rows_per_batch) = (8i64, 800i64);
+        let payload = "x".repeat(1024);
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".to_string())]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("payload", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("p")
+                .build()?,
+        )];
+        // One partial state batch per input batch, so the final aggregate reads eight state
+        // batches, spills several runs and merges them. The partial states are computed
+        // without a bound: only the final stage is measured.
+        let mut state = vec![];
+        let mut state_schema = Arc::clone(&schema);
+        for b in 0..batches_n {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        b * rows_per_batch..(b + 1) * rows_per_batch,
+                    )),
+                    Arc::new(StringArray::from(vec![
+                        payload.as_str();
+                        rows_per_batch as usize
+                    ])),
+                ],
+            )?;
+            let input =
+                TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+            let partial = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                aggr_expr.clone(),
+                vec![None],
+                input,
+                Arc::clone(&schema),
+            )?);
+            state_schema = partial.schema();
+            state.extend(
+                collect(partial.execute(0, Arc::new(TaskContext::default()))?).await?,
+            );
+        }
+        let state_input = TestMemoryExec::try_new_exec(&[state], state_schema, None)?;
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggr_expr,
+            vec![None],
+            state_input,
+            Arc::clone(&schema),
+        )?);
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(8192))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::new(FairSpillPool::new(2 * 1024 * 1024)))
+                        .build_arc()?,
+                ),
+        );
+
+        let out = collect(final_agg.execute(0, task_ctx)?).await?;
+
+        let groups: usize = out.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(groups, (batches_n * rows_per_batch) as usize);
+        for batch in &out {
+            let p = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(p.null_count(), 0);
+            assert!((0..p.len()).all(|row| p.value(row).len() == 1024));
+        }
+        let spills = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
         assert!(
             spills > 1,
-            "the final aggregate must spill more than one run"
+            "the final aggregate must spill several runs to merge"
         );
         Ok(())
     }

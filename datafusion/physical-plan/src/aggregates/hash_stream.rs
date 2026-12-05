@@ -1726,10 +1726,10 @@ mod tests {
             .metrics()
             .and_then(|m| m.spill_count())
             .unwrap_or(0);
-        assert!(
-            spills > 1,
-            "the final aggregate must spill more than one run"
-        );
+        // The partial state is one batch, so the final aggregate spills one run and reads it
+        // back chunk by chunk; several merged runs are
+        // `final_hash_replay_of_many_wide_runs_seats_in_its_share`.
+        assert!(spills >= 1, "the final aggregate must spill");
         Ok(())
     }
 

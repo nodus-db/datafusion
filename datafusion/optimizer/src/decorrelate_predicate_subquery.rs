@@ -168,6 +168,22 @@ fn rewrite_inner_subqueries(
             subquery: Subquery { subquery, .. },
             negated,
         }) => {
+            // The `LeftMark` mark is two-valued: it turns UNKNOWN (a NULL in `x` or in the set)
+            // into FALSE, which `NOT`/`OR` then turn into TRUE. When neither side can be NULL the
+            // mark is exact; otherwise use the three-valued rewrite of projections.
+            let may_be_null = expr.nullable(cur_input.schema())?
+                || subquery.schema().field(0).is_nullable();
+            if may_be_null {
+                let (plan, replacement) = projected_subquery(
+                    &cur_input,
+                    &subquery,
+                    Some(expr.as_ref()),
+                    negated,
+                    alias,
+                )?;
+                cur_input = plan;
+                return Ok(Transformed::yes(replacement));
+            }
             let in_predicate = subquery
                 .head_output_expr()?
                 .map_or(plan_err!("single expression required."), |output_expr| {
@@ -315,6 +331,8 @@ fn projected_subquery(
         _ => None,
     };
     let mut keys: Vec<(Expr, Column)> = vec![];
+    // Conjuncts over outer columns only: when one is not TRUE the subquery set is empty.
+    let mut guards: Vec<Expr> = vec![];
     for conjunct in join
         .filter
         .clone()
@@ -322,6 +340,10 @@ fn projected_subquery(
         .unwrap_or_default()
     {
         if Some(&conjunct) == match_conjunct.as_ref() || conjunct == lit(true) {
+            continue;
+        }
+        if !refs_alias(&conjunct, &alias)? {
+            guards.push(conjunct);
             continue;
         }
         let Expr::BinaryExpr(BinaryExpr {
@@ -353,7 +375,7 @@ fn projected_subquery(
 
     let Some(y_col) = y_col else {
         // EXISTS
-        if !keys.is_empty() {
+        if !keys.is_empty() || !guards.is_empty() {
             return Ok((mark_plan, if negated { !mark } else { mark }));
         }
         let facts = LogicalPlanBuilder::from(right)
@@ -396,7 +418,11 @@ fn projected_subquery(
     };
     let (cnt, cnt_nn) = (g_col("cnt"), g_col("cnt_nn"));
     let x = in_expr.cloned().unwrap_or_else(|| lit(true));
-    let value = when(mark, lit(true))
+    let mut case = when(mark, lit(true));
+    if let Some(guard) = conjunction(guards) {
+        case = case.when(guard.is_not_true(), lit(false));
+    }
+    let value = case
         .when(
             cnt.clone().is_null().or(cnt.clone().eq(lit(0i64))),
             lit(false),

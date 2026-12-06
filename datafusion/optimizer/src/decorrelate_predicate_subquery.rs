@@ -36,8 +36,8 @@ use datafusion_expr::expr_rewriter::{NamePreserver, create_col_from_scalar_expr}
 use datafusion_expr::logical_plan::{JoinType, Projection, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
-    BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator, exists,
-    in_subquery, lit, not, not_exists, not_in_subquery, when,
+    BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
+    exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
 };
 use datafusion_functions_aggregate::count::{count, count_all};
 

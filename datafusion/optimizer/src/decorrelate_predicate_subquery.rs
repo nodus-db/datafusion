@@ -150,57 +150,82 @@ fn rewrite_inner_subqueries(
     config: &dyn OptimizerConfig,
 ) -> Result<(LogicalPlan, Expr)> {
     let mut cur_input = outer;
-    let alias = config.alias_generator();
-    let expr_without_subqueries = expr.transform(|e| match e {
+    let expr = rewrite_embedded(expr, true, &mut cur_input, config.alias_generator())?;
+    Ok((cur_input, expr))
+}
+
+/// `monotone`: the path from the filter predicate to `expr` is only `AND`/`OR`, so for a
+/// non-negated `IN` UNKNOWN and FALSE give the same filter result and the two-valued
+/// `LeftMark` mark is exact. Under `NOT` (a negated `IN` included) or any other expression
+/// UNKNOWN must survive, so a nullable `IN` takes the three-valued rewrite of projections.
+fn rewrite_embedded(
+    expr: Expr,
+    monotone: bool,
+    cur_input: &mut LogicalPlan,
+    alias: &Arc<AliasGenerator>,
+) -> Result<Expr> {
+    match expr {
         Expr::Exists(Exists {
             subquery: Subquery { subquery, .. },
             negated,
-        }) => match mark_join(&cur_input, &subquery, None, negated, alias)? {
+        }) => match mark_join(cur_input, &subquery, None, negated, alias)? {
             Some((plan, exists_expr)) => {
-                cur_input = plan;
-                Ok(Transformed::yes(exists_expr))
+                *cur_input = plan;
+                Ok(exists_expr)
             }
-            None if negated => Ok(Transformed::no(not_exists(subquery))),
-            None => Ok(Transformed::no(exists(subquery))),
+            None if negated => Ok(not_exists(subquery)),
+            None => Ok(exists(subquery)),
         },
         Expr::InSubquery(InSubquery {
             expr,
             subquery: Subquery { subquery, .. },
             negated,
         }) => {
-            // The `LeftMark` mark is two-valued: it turns UNKNOWN (a NULL in `x` or in the set)
-            // into FALSE, which `NOT`/`OR` then turn into TRUE. When neither side can be NULL the
-            // mark is exact; otherwise use the three-valued rewrite of projections.
-            let may_be_null = expr.nullable(cur_input.schema())?
-                || subquery.schema().field(0).is_nullable();
-            if may_be_null {
+            let exact = (monotone && !negated)
+                || (!expr.nullable(cur_input.schema())?
+                    && !subquery.schema().field(0).is_nullable());
+            if !exact {
                 let (plan, replacement) = projected_subquery(
-                    &cur_input,
+                    cur_input,
                     &subquery,
                     Some(expr.as_ref()),
                     negated,
                     alias,
                 )?;
-                cur_input = plan;
-                return Ok(Transformed::yes(replacement));
+                *cur_input = plan;
+                return Ok(replacement);
             }
             let in_predicate = subquery
                 .head_output_expr()?
                 .map_or(plan_err!("single expression required."), |output_expr| {
                     Ok(Expr::eq(*expr.clone(), output_expr))
                 })?;
-            match mark_join(&cur_input, &subquery, Some(&in_predicate), negated, alias)? {
+            match mark_join(cur_input, &subquery, Some(&in_predicate), negated, alias)? {
                 Some((plan, exists_expr)) => {
-                    cur_input = plan;
-                    Ok(Transformed::yes(exists_expr))
+                    *cur_input = plan;
+                    Ok(exists_expr)
                 }
-                None if negated => Ok(Transformed::no(not_in_subquery(*expr, subquery))),
-                None => Ok(Transformed::no(in_subquery(*expr, subquery))),
+                None if negated => Ok(not_in_subquery(*expr, subquery)),
+                None => Ok(in_subquery(*expr, subquery)),
             }
         }
-        _ => Ok(Transformed::no(e)),
-    })?;
-    Ok((cur_input, expr_without_subqueries.data))
+        e => {
+            let monotone = monotone
+                && matches!(
+                    &e,
+                    Expr::BinaryExpr(BinaryExpr {
+                        op: Operator::And | Operator::Or,
+                        ..
+                    })
+                );
+            Ok(e.map_children(|c| {
+                Ok(Transformed::yes(rewrite_embedded(
+                    c, monotone, cur_input, alias,
+                )?))
+            })?
+            .data)
+        }
+    }
 }
 
 /// Rewrite `IN`/`EXISTS` subqueries inside the expressions of a projection (Nodus patch,

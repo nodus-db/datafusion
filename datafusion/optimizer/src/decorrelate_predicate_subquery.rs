@@ -102,6 +102,27 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
         for subquery_expr in with_subqueries {
             match extract_subquery_info(subquery_expr) {
                 // The subquery expression is at the top level of the filter
+                // A correlated nullable NOT IN: the null-aware anti join takes one join key, so
+                // the correlation keys need the three-valued rewrite; WHERE keeps the TRUE rows.
+                SubqueryPredicate::Top(subquery)
+                    if subquery.negated
+                        && !subquery.query.outer_ref_columns.is_empty()
+                        && subquery.where_in_expr.as_ref().is_some_and(|x| {
+                            x.nullable(cur_input.schema()).unwrap_or(true)
+                                || subquery.query.subquery.schema().field(0).is_nullable()
+                        }) =>
+                {
+                    let x = subquery.where_in_expr.as_ref();
+                    let (plan, value) = projected_subquery(
+                        &cur_input,
+                        &subquery.query.subquery,
+                        x,
+                        true,
+                        config.alias_generator(),
+                    )?;
+                    cur_input = plan;
+                    other_exprs.push(value);
+                }
                 SubqueryPredicate::Top(subquery) => {
                     match build_join_top(&subquery, &cur_input, config.alias_generator())?
                     {

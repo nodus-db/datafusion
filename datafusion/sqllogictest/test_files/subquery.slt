@@ -1248,12 +1248,18 @@ where t1.t1_id = 11 or t1.t1_id + 12 not in (select t2.t2_id + 1 from t2 where t
 ----
 logical_plan
 01)Projection: t1.t1_id, t1.t1_name, t1.t1_int
-02)--Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark
-03)----LeftMark Join: CAST(t1.t1_id AS Int64) + Int64(12) = __correlated_sq_1.t2.t2_id + Int64(1) Filter: t1.t1_int > Int32(0)
-04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
-06)--------Projection: CAST(t2.t2_id AS Int64) + Int64(1)
-07)----------TableScan: t2 projection=[t2_id]
+02)--Inner Join:  Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark AND (CAST(t1.t1_id AS Int64) + Int64(12) IS NOT NULL OR __correlated_sq_1.mark OR t1.t1_int > Int32(0) IS NOT TRUE OR __correlated_sq_1_g.cnt = Int64(0) OR Boolean(NULL)) AND (__correlated_sq_1_g.cnt <= __correlated_sq_1_g.cnt_nn OR __correlated_sq_1.mark OR t1.t1_int > Int32(0) IS NOT TRUE OR __correlated_sq_1_g.cnt = Int64(0) OR CAST(t1.t1_id AS Int64) + Int64(12) IS NULL OR Boolean(NULL))
+03)----SubqueryAlias: __correlated_sq_1_g
+04)------Aggregate: groupBy=[[]], aggr=[[count(Int64(1)) AS count(*) AS cnt, count(__correlated_sq_1.t2.t2_id + Int64(1)) AS cnt_nn]]
+05)--------SubqueryAlias: __correlated_sq_1
+06)----------Projection: CAST(t2.t2_id AS Int64) + Int64(1)
+07)------------TableScan: t2 projection=[t2_id]
+08)----Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark
+09)------LeftMark Join: CAST(t1.t1_id AS Int64) + Int64(12) = __correlated_sq_1.t2.t2_id + Int64(1) Filter: t1.t1_int > Int32(0)
+10)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
+11)--------SubqueryAlias: __correlated_sq_1
+12)----------Projection: CAST(t2.t2_id AS Int64) + Int64(1)
+13)------------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
 select t1.t1_id,

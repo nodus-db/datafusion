@@ -627,6 +627,22 @@ mod tests {
         settings
     }
 
+    /// The default `try_grow_urgent` is `try_grow`: the same admission, the same refusal, and a
+    /// refusal leaves the reservation unchanged.
+    #[test]
+    fn try_grow_urgent_defaults_to_try_grow() {
+        let pool = Arc::new(GreedyMemoryPool::new(100)) as _;
+        let r = MemoryConsumer::new("r").register(&pool);
+        r.try_grow_urgent(60).unwrap();
+        assert_eq!((r.size(), pool.reserved()), (60, 60));
+        let urgent = r.try_grow_urgent(41).unwrap_err().strip_backtrace();
+        let plain = r.try_grow(41).unwrap_err().strip_backtrace();
+        assert_eq!(urgent, plain);
+        assert_eq!((r.size(), pool.reserved()), (60, 60));
+        r.try_grow_urgent(40).unwrap();
+        assert_eq!(pool.reserved(), 100);
+    }
+
     #[test]
     fn test_fair() {
         let pool = Arc::new(FairSpillPool::new(100)) as _;

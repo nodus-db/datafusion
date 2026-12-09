@@ -207,6 +207,12 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn try_grow_urgent(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        self.inner.try_grow_urgent(reservation, additional)?;
+        self.record(additional);
+        Ok(())
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }

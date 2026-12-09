@@ -212,6 +212,16 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// On error the `allocation` will not be increased in size
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
+    /// [`Self::try_grow`] for growth the caller cannot spill away and has no other recourse for
+    /// (a join's bitmap or a batch it must accept to make progress). A pool that can obtain more
+    /// memory from elsewhere than it holds now (a pool leased from a statement-wide budget)
+    /// does so before it refuses; the default is `try_grow`.
+    ///
+    /// On error the `allocation` will not be increased in size
+    fn try_grow_urgent(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        self.try_grow(reservation, additional)
+    }
+
     /// Return the total amount of memory reserved
     fn reserved(&self) -> usize;
 
@@ -472,6 +482,14 @@ impl MemoryReservation {
     /// in the pool.
     pub fn try_grow(&self, capacity: usize) -> Result<()> {
         self.registration.pool.try_grow(self, capacity)?;
+        self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// [`Self::try_grow`] for growth this reservation's owner cannot spill away
+    /// (see [`MemoryPool::try_grow_urgent`]).
+    pub fn try_grow_urgent(&self, capacity: usize) -> Result<()> {
+        self.registration.pool.try_grow_urgent(self, capacity)?;
         self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
         Ok(())
     }

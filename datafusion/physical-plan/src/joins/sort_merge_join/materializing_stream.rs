@@ -996,7 +996,7 @@ impl MaterializingSortMergeJoinStream {
                         // The batch is back in memory, so we must account for its size.
                         let newly_allocated =
                             bb.size_estimation.saturating_sub(bb.reserved_amount);
-                        self.reservation.grow(newly_allocated);
+                        self.reservation.try_grow_urgent(newly_allocated)?;
                         bb.reserved_amount = bb.size_estimation;
 
                         self.join_metrics
@@ -1098,14 +1098,11 @@ impl MaterializingSortMergeJoinStream {
 
                         // Join key arrays remain in memory after the batch is
                         // spilled — the comparator needs them for key boundary
-                        // detection. Force-grow the reservation so the pool
-                        // reflects actual memory usage even if this pushes
-                        // pool.reserved() above the configured limit. This is
-                        // safe because the memory is physically consumed and
-                        // not tracking it would let other operators over-allocate
-                        // against a stale pool view.
+                        // detection. The memory is physically held, so the pool must
+                        // count it: an urgent growth (a pool that can lease more gives
+                        // it), a typed refusal otherwise, never an uncounted overshoot.
                         let join_arrays_mem = buffered_batch.join_arrays_mem;
-                        self.reservation.grow(join_arrays_mem);
+                        self.reservation.try_grow_urgent(join_arrays_mem)?;
                         buffered_batch.reserved_amount = join_arrays_mem;
                         self.join_metrics
                             .peak_mem_used()

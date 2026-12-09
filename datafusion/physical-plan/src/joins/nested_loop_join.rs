@@ -1098,16 +1098,21 @@ impl SpillStateActive {
     /// passes over the same right batch), the existing entry is OR-merged
     /// with `values`. Because `bitor` produces a buffer of the same bit
     /// length, the reservation does not need to be adjusted on merge.
-    fn merge_current_right_bitmap(&mut self, idx: usize, values: BooleanBuffer) {
+    fn merge_current_right_bitmap(
+        &mut self,
+        idx: usize,
+        values: BooleanBuffer,
+    ) -> Result<()> {
         if idx >= self.global_right_bitmaps.len() {
             // First encounter of this right batch — account memory and store.
             // The bitmap has one bit per right row, so for very large right
             // inputs the accumulated size can be non-negligible (e.g.,
             // 1M rows ≈ 125 KB per batch).
-            // Use infallible `grow` because we must accept the bitmap to
-            // preserve correctness — the fallback path has no other recourse.
+            // The bitmap must be accepted to preserve correctness — the fallback path has no
+            // other recourse, so the growth is urgent: a pool that can lease more gives it,
+            // otherwise the join ends with a typed `ResourcesExhausted`, never an overshoot.
             let bytes = values.len().div_ceil(8);
-            self.global_right_bitmaps_reservation.grow(bytes);
+            self.global_right_bitmaps_reservation.try_grow_urgent(bytes)?;
             self.global_right_bitmaps.push(values);
         } else {
             // Subsequent left chunk pass — OR merge. Same bit length, so
@@ -1115,6 +1120,7 @@ impl SpillStateActive {
             self.global_right_bitmaps[idx] =
                 self.global_right_bitmaps[idx].bitor(&values);
         }
+        Ok(())
     }
 }
 
@@ -1750,8 +1756,11 @@ impl NestedLoopJoinStream {
                         break;
                     } else if !can_grow {
                         // No pending batches yet — we must accept this batch
-                        // to make progress, even if it exceeds the budget.
-                        active.reservation.grow(batch_size);
+                        // to make progress: the growth is urgent, a typed refusal when the
+                        // pool cannot give it.
+                        if let Err(e) = active.reservation.try_grow_urgent(batch_size) {
+                            return ControlFlow::Break(Poll::Ready(Some(Err(e))));
+                        }
                     }
 
                     self.metrics.join_metrics.build_mem_used.add(batch_size);
@@ -1805,8 +1814,10 @@ impl NestedLoopJoinStream {
         let n_rows = merged_batch.num_rows();
         let visited_left_side = if with_visited {
             let buffer_size = n_rows.div_ceil(8);
-            // Use infallible grow for bitmap — it's small
-            active.reservation.grow(buffer_size);
+            // The bitmap is small but must be accepted: an urgent, typed-refusal growth.
+            if let Err(e) = active.reservation.try_grow_urgent(buffer_size) {
+                return ControlFlow::Break(Poll::Ready(Some(Err(e))));
+            }
             self.metrics.join_metrics.build_mem_used.add(buffer_size);
             let mut buffer = BooleanBufferBuilder::new(n_rows);
             buffer.append_n(n_rows, false);
@@ -1962,7 +1973,9 @@ impl NestedLoopJoinStream {
 
             if let SpillState::Active(ref mut active) = self.spill_state {
                 let idx = active.right_batch_index;
-                active.merge_current_right_bitmap(idx, values);
+                if let Err(e) = active.merge_current_right_bitmap(idx, values) {
+                    return ControlFlow::Break(Poll::Ready(Some(Err(e))));
+                }
                 active.right_batch_index += 1;
             }
 
